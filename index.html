@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Kasse">
+<title>Kinderkasse</title>
+<style>
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:#dfeaf6;color:#14233b;font:17px ui-rounded,system-ui,sans-serif}
+main{max-width:460px;margin:0 auto;padding:calc(env(safe-area-inset-top) + 12px) 16px calc(env(safe-area-inset-bottom) + 24px);display:flex;flex-direction:column;gap:12px}
+button,input{font:inherit;border:0;border-radius:14px;padding:12px}
+button{font-weight:700;background:#fff;color:#14233b;touch-action:manipulation}
+.red{background:#d92d2d;color:#fff;font-size:22px}.green{background:#157a45;color:#fff;font-size:22px}
+video{width:100%;aspect-ratio:1;object-fit:cover;border-radius:18px;background:#12301f}
+.lcd{background:#12301f;color:#8dffb0;border-radius:16px;padding:12px;text-align:center;font:700 26px ui-monospace,monospace;min-height:84px}
+.row{display:flex;gap:8px;align-items:center}.row>*{flex:1;min-width:0}.row button.x{flex:0}
+.card{background:#fff;border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:8px}
+.card input{background:#eef3fa;width:100%}
+#choices button{font-size:20px;background:#ffd23f}
+small{color:#52627d}
+</style>
+</head>
+<body>
+<main>
+<button id="start" class="green" disabled>Modell lädt …</button>
+<video id="video" playsinline muted hidden></video>
+<div class="lcd" id="lcd" aria-live="polite">Hallo!</div>
+<div class="row" id="choices" hidden></div>
+
+<div id="app" hidden style="display:flex;flex-direction:column;gap:12px">
+  <div class="card"><div id="bon"></div><b id="total">SUMME 0,00 €</b></div>
+  <button id="pay" class="green">💶 Bezahlen</button>
+  <details class="card"><summary>Für Erwachsene</summary>
+    <button id="learn" class="red">➕ Neues Produkt anlernen</button>
+    <button id="empty">🫥 „Nichts im Bild“ anlernen</button>
+    <div id="products"></div>
+    <label>Strenge <span id="thv"></span><input id="th" type="range" min="0.4" max="0.95" step="0.01"></label>
+    <small id="debug"></small>
+  </details>
+</div>
+
+<form id="form" class="card" hidden>
+  <input id="name" placeholder="Name, z. B. Banane" required maxlength="30">
+  <input id="emoji" placeholder="Emoji, z. B. 🍌" maxlength="4">
+  <input id="price" inputmode="decimal" placeholder="Preis in Euro, z. B. 0,35" required>
+  <div class="row"><button type="button" id="cancel">Abbrechen</button><button class="green">Speichern</button></div>
+</form>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js"></script>
+<script type="module">
+const CDN='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL='https://huggingface.co/litert-community/MediaPipe-ImageEmbedder-MobileNet-V3-Small/resolve/main/mobilenet_v3_small.tflite';
+const $=id=>document.getElementById(id);
+const eur=c=>(c/100).toFixed(2).replace('.',',')+' €';
+const video=$('video');
+const canvas=document.createElement('canvas');canvas.width=canvas.height=480;
+const ctx=canvas.getContext('2d',{willReadFrequently:true});
+
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}};
+function save(){try{localStorage.setItem('products',JSON.stringify(products));localStorage.setItem('background',JSON.stringify(background));return true}catch{alert('Speicher voll. Bitte Produkte löschen.');return false}}
+let products=load('products',[]),background=load('background',[]);
+let threshold=load('threshold',0.65);
+let embedder,reader,mode='off',basket=[],paid=false,ac,draft;
+let last='',streak=0,locked='',away=0,frame=0;
+
+/* Vektoren platzsparend speichern: Int8 als Base64 */
+function pack(v){let m=0;for(const x of v)m=Math.max(m,Math.abs(x));
+  return btoa(String.fromCharCode(...Array.from(v,x=>Math.round(x/(m||1)*127)&255)))}
+const cache=new Map();
+function unpack(s){let v=cache.get(s);if(v)return v;
+  v=Float32Array.from(atob(s),c=>c.charCodeAt(0)<<24>>24);
+  const n=Math.hypot(...v)||1;v=v.map(x=>x/n);cache.set(s,v);return v}
+const dot=(a,b)=>{let s=0;for(let i=0;i<a.length;i++)s+=a[i]*b[i];return s};
+const best=(v,list)=>list.reduce((m,s)=>Math.max(m,dot(v,unpack(s))),-1);
+
+function grab(){
+  const w=video.videoWidth,h=video.videoHeight,side=Math.min(w,h);
+  ctx.drawImage(video,(w-side)/2,(h-side)/2,side,side,0,0,480,480);
+}
+function embed(){
+  const v=embedder.embed(canvas).embeddings[0].floatEmbedding;
+  const n=Math.hypot(...v)||1;return Float32Array.from(v,x=>x/n);
+}
+function barcode(){
+  if(!reader)return null;
+  try{const src=new ZXing.HTMLCanvasElementLuminanceSource(canvas);
+    return reader.decodeWithState(new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(src))).getText()}
+  catch{return null}
+}
+
+function beep(f=1500,d=.12,t=0){if(!ac)return;const o=ac.createOscillator(),g=ac.createGain();o.type='square';o.frequency.value=f;g.gain.value=.08;o.connect(g).connect(ac.destination);o.start(ac.currentTime+t);o.stop(ac.currentTime+t+d)}
+function say(s){try{speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(s);u.lang='de-DE';speechSynthesis.speak(u)}catch{}}
+const show=t=>$('lcd').textContent=t;
+
+function add(p){
+  if(paid){basket=[];paid=false}
+  basket.push(p);locked=p.id;away=0;streak=0;$('choices').hidden=true;
+  beep();say(p.name);show(`${p.emoji} ${p.name}  ${eur(p.cents)}`);renderBon();
+}
+function renderBon(){
+  $('bon').textContent='';
+  basket.forEach((p,i)=>{const r=document.createElement('div');r.className='row';
+    const a=document.createElement('span');a.textContent=`${p.emoji} ${p.name}  ${eur(p.cents)}`;
+    const x=document.createElement('button');x.className='x';x.textContent='✕';x.onclick=()=>{basket.splice(i,1);paid=false;renderBon()};
+    r.append(a,x);$('bon').append(r)});
+  $('total').textContent='SUMME '+eur(basket.reduce((s,p)=>s+p.cents,0));
+}
+function renderProducts(){
+  $('products').textContent='';
+  for(const p of products){const r=document.createElement('div');r.className='row';
+    const a=document.createElement('span');a.textContent=`${p.emoji} ${p.name}  ${eur(p.cents)}${p.code?' ▮▯▮':''}`;
+    const x=document.createElement('button');x.className='x';x.textContent='🗑';
+    x.onclick=()=>{if(confirm(p.name+' löschen?')){products=products.filter(q=>q!==p);save();renderProducts()}};
+    r.append(a,x);$('products').append(r)}
+}
+function offer(list){
+  const box=$('choices');box.textContent='';
+  for(const p of list){const b=document.createElement('button');b.textContent=`${p.emoji} ${p.name}`;b.onclick=()=>add(p);box.append(b)}
+  box.hidden=false;show('Was ist das?');
+}
+
+function tick(){
+  if(mode==='scan'&&video.readyState>=2&&!document.hidden){
+    const t0=performance.now();
+    grab();
+    const code=(++frame%3===0)?barcode():null;
+    const hit=code&&products.find(p=>p.code===code);
+    if(hit){if(locked!==hit.id)add(hit);else away=0}
+    else{
+      const v=embed();
+      const ranked=products.map(p=>({p,s:best(v,p.vecs)})).sort((a,b)=>b.s-a.s);
+      const bg=best(v,background),a=ranked[0],b=ranked[1];
+      const seen=a&&a.s>=threshold&&a.s>bg;
+      /* gesperrt, bis das Produkt wieder aus dem Bild ist */
+      if(locked){away=(!seen||a.p.id!==locked)?away+1:0;if(away>=5)locked=''}
+      const id=seen?a.p.id:'';
+      streak=id&&id===last?streak+1:0;last=id;
+      if(seen&&id!==locked&&streak>=2){
+        if(!b||a.s-b.s>=0.04)add(a.p);
+        else if(streak>=6&&$('choices').hidden)offer([a.p,b.p]);
+      }
+      $('debug').textContent=`${Math.round(performance.now()-t0)} ms · ${a?a.p.name+' '+a.s.toFixed(2):'keine Produkte'}${b?' · '+b.p.name+' '+b.s.toFixed(2):''} · leer ${bg.toFixed(2)}`;
+    }
+  }
+  setTimeout(tick,120);
+}
+
+/* ca. 3 Sekunden lang 15 Ansichten sammeln */
+async function record(text){
+  const vecs=[];let code=null;
+  for(let i=3;i>0;i--){show(`${text} … ${i}`);await new Promise(r=>setTimeout(r,700))}
+  for(let i=0;i<15;i++){grab();vecs.push(pack(embed()));code=code||barcode();show(`${text}  ${i+1}/15`);beep(600,.03);await new Promise(r=>setTimeout(r,200))}
+  return{vecs,code};
+}
+$('learn').onclick=async()=>{
+  if(mode!=='scan')return;mode='learn';$('choices').hidden=true;scrollTo(0,0);
+  draft=await record('Langsam drehen');
+  beep(1200);show('Name und Preis?');$('app').hidden=true;$('form').hidden=false;$('form').reset();
+};
+$('empty').onclick=async()=>{
+  if(mode!=='scan')return;mode='learn';scrollTo(0,0);
+  background=(await record('Nichts hinhalten')).vecs;save();show('Gemerkt!');mode='scan';
+};
+function closeForm(){$('form').hidden=true;$('app').hidden=false;mode='scan';draft=null}
+$('cancel').onclick=()=>{closeForm();show('Hallo!')};
+$('form').onsubmit=e=>{e.preventDefault();
+  const cents=Math.round(parseFloat($('price').value.replace(',','.'))*100);
+  if(!(cents>=0)){$('price').value='';$('price').focus();return}
+  const p={id:String(Date.now()),name:$('name').value.trim(),emoji:$('emoji').value.trim()||'📦',cents,...draft};
+  products.push(p);
+  if(!save()){products.pop();return}
+  locked=p.id;renderProducts();closeForm();show('Gespeichert!');
+};
+$('pay').onclick=()=>{if(!basket.length||paid)return;paid=true;beep(880);beep(1180,.12,.14);beep(1560,.25,.28);
+  show('🎉 '+$('total').textContent);say('Danke für deinen Einkauf!')};
+$('th').value=threshold;$('thv').textContent=threshold;
+$('th').oninput=e=>{threshold=+e.target.value;$('thv').textContent=threshold;try{localStorage.setItem('threshold',threshold)}catch{}};
+
+async function camera(){
+  video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'},audio:false});
+  video.hidden=false;await video.play();
+}
+$('start').onclick=async()=>{
+  ac=ac||new(window.AudioContext||window.webkitAudioContext)();ac.resume();
+  try{await camera()}catch(e){show('Kamera nicht erlaubt');return}
+  $('start').hidden=true;$('app').hidden=false;mode='scan';
+  show(products.length?'Was kaufst du?':'Erst Produkte anlernen');tick();
+};
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden&&mode!=='off'){ac?.resume();if(video.srcObject?.getVideoTracks()[0]?.readyState!=='live')camera().catch(()=>show('Seite neu laden'));else video.play()}
+});
+
+renderProducts();renderBon();
+try{
+  const {FilesetResolver,ImageEmbedder}=await import(CDN+'/vision_bundle.mjs');
+  const files=await FilesetResolver.forVisionTasks(CDN+'/wasm');
+  const make=delegate=>ImageEmbedder.createFromOptions(files,{baseOptions:{modelAssetPath:MODEL,delegate},runningMode:'IMAGE'});
+  embedder=await make('GPU').catch(()=>make('CPU'));
+  if(window.ZXing){reader=new ZXing.MultiFormatReader();
+    reader.setHints(new Map([[ZXing.DecodeHintType.POSSIBLE_FORMATS,[ZXing.BarcodeFormat.EAN_13,ZXing.BarcodeFormat.EAN_8,ZXing.BarcodeFormat.UPC_A]]]))}
+  $('start').disabled=false;$('start').textContent='▶️ Kasse öffnen';
+}catch(e){$('start').textContent='Modell lädt nicht';show('Internet prüfen, Seite neu laden');console.error(e)}
+</script>
+</body>
+</html>
